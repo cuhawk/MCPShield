@@ -1,6 +1,6 @@
 # MCPShield
 
-[![Architecture & Case Study](https://img.shields.io/badge/Case%20Study-sourald.com-0ea5e9?style=flat-square)](https://sourald.com/writing/mcp-zero-trust-sandboxing/) [![Interactive Demos](https://img.shields.io/badge/Live%20Demos-sourald.com%2Fdemos-6366f1?style=flat-square)](https://sourald.com/demos/)
+[![Architecture & Case Study](https://img.shields.io/badge/Case%20Study-sourald.com-0ea5e9?style=flat-square)](https://sourald.com/writing/mcp-zero-trust-sandboxing/) [![Interactive Demos](https://img.shields.io/badge/Live%20Demos-sourald.com%2Fdemos-6366f1?style=flat-square)](https://sourald.com/demos/) [![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/cuhawk/mcpshield)
 
 ![MCPShield verified terminal benchmark](assets/demo-terminal.svg)
 
