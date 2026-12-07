@@ -10,7 +10,7 @@ from urllib.parse import unquote
 import yaml
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class Denied(ValueError):
@@ -56,13 +56,26 @@ class Policy(BaseModel):
     tools: dict[str, ToolPolicy]
     deny: list[str] = Field(default_factory=list)
 
-    @classmethod
-    def load(cls, path):
-        return cls.parse(Path(path).read_bytes())
+    require_pinned_tools: bool = False
+    tool_lockfile: Path | None = None
+
+    @model_validator(mode="after")
+    def validate_pin_config(self):
+        if self.require_pinned_tools and self.tool_lockfile is None:
+            raise ValueError("require_pinned_tools requires tool_lockfile")
+        return self
 
     @classmethod
-    def parse(cls, content):
-        return cls.model_validate(yaml.safe_load(content))
+    def load(cls, path):
+        path = Path(path).absolute()
+        return cls.parse(path.read_bytes(), directory=path.parent)
+
+    @classmethod
+    def parse(cls, content, *, directory=None):
+        policy = cls.model_validate(yaml.safe_load(content))
+        if directory is not None and policy.tool_lockfile is not None:
+            policy.tool_lockfile = directory / policy.tool_lockfile
+        return policy
 
     def rule(self, name):
         if name not in self.tools or any(fnmatchcase(name, p) for p in self.deny):
@@ -96,9 +109,9 @@ class PolicyReloader:
     """One watcher publishes snapshots. Requests read the current reference directly."""
 
     def __init__(self, path):
-        self.path = Path(path)
+        self.path = Path(path).absolute()
         self._content = self.path.read_bytes()
-        self._current = Policy.parse(self._content)
+        self._current = Policy.parse(self._content, directory=self.path.parent)
         self._last_read_error = None
         self._reloading = False
 
@@ -111,7 +124,7 @@ class PolicyReloader:
         if content == self._content:
             return None
         try:
-            return content, Policy.parse(content), None
+            return content, Policy.parse(content, directory=self.path.parent), None
         except (ValueError, TypeError, SchemaError, yaml.YAMLError, RecursionError) as exc:
             return content, None, exc
 

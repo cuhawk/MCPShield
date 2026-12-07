@@ -17,6 +17,15 @@ from .policy import Policy, PolicyReloader
 from .proxy import HTTPUpstream, Proxy, StdioUpstream, http_app, stdio
 from .sandbox import kubernetes, seccomp
 from .telemetry import Audit
+from .tool_pin import (
+    DEFAULT_LOCKFILE,
+    Drift,
+    export_drift_sarif,
+    read_tool_catalog,
+    verify_tools_against_lockfile,
+    write_json,
+    write_tool_lockfile,
+)
 from .transport_guard import LOOPBACK_HOSTS, MAX_MESSAGE, TransportGuard
 
 
@@ -28,6 +37,13 @@ def main():
     generate.add_argument("--network", action="store_true")
     generate.add_argument("--kubernetes", nargs=3, metavar=("NAME", "IMAGE", "NAMESPACE"))
     commands.add_parser("demo-report")
+    pin = commands.add_parser("pin-tools", help="Pin a reviewed tools/list snapshot")
+    verify_tools = commands.add_parser("verify-tools", help="Detect tool definition drift")
+    for command in (pin, verify_tools):
+        command.add_argument("--lockfile", type=Path, default=Path(DEFAULT_LOCKFILE))
+        command.add_argument("--tools-json", type=Path, required=True)
+    verify_tools.add_argument("--sarif", type=Path)
+    verify_tools.add_argument("--fail-on-drift", action="store_true")
     serve = commands.add_parser("proxy")
     serve.add_argument("policy")
     upstream = serve.add_mutually_exclusive_group(required=True)
@@ -56,6 +72,31 @@ def main():
         Audit(sys.stdout).record("demo")
     elif args.command == "check":
         Policy.load(args.policy)
+    elif args.command in {"pin-tools", "verify-tools"}:
+        try:
+            input_path = args.tools_json.resolve()
+            lock_path = args.lockfile.resolve()
+            if input_path == lock_path:
+                parser.error("--tools-json and --lockfile must use different files")
+            tools = read_tool_catalog(args.tools_json)
+            if args.command == "pin-tools":
+                write_tool_lockfile(tools, args.lockfile)
+                print(f"Pinned {len(tools)} tool definitions.")
+                return 0
+            if args.sarif is not None and args.sarif.resolve() in {input_path, lock_path}:
+                parser.error("--sarif must use a separate output file")
+            findings = verify_tools_against_lockfile(tools, args.lockfile)
+            if args.sarif is not None:
+                report = export_drift_sarif(findings, tools_json=args.tools_json,
+                                           lockfile=args.lockfile)
+                write_json(args.sarif, report)
+            changed = [item for item in findings if item.status != Drift.UNCHANGED]
+            for item in changed:
+                print(f"{item.status}: {json.dumps(item.name)}")
+            print(f"{len(changed)} tool definition changes.")
+            return int(args.fail_on_drift and bool(changed))
+        except (OSError, ValueError, RecursionError, RuntimeError) as exc:
+            parser.error(str(exc))
     else:
         if not math.isfinite(args.policy_reload_interval) or args.policy_reload_interval <= 0:
             parser.error("--policy-reload-interval must be finite and positive")

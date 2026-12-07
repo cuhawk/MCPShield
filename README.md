@@ -53,6 +53,46 @@ scoped token provider if the upstream server requires credentials. Incoming Auth
 The proxy supports newline-delimited stdio and HTTP POST with JSON or SSE
 responses. It implements a restricted tools-only MCP profile.
 
+### Tool Pinning & Rug-Pull Drift Guard
+
+Capture and review the upstream's `tools/list` catalog, then pin the approved
+definitions. The CLI accepts a tool array, a result object, or a JSON-RPC reply.
+For a paginated catalog, combine all pages into one tool array first.
+
+```sh
+mcpshield pin-tools --tools-json approved-tools.json --lockfile mcpshield.tools.lock.json
+mcpshield verify-tools --tools-json current-tools.json --lockfile mcpshield.tools.lock.json \
+  --sarif tool-drift.sarif --fail-on-drift
+```
+
+Keep one reviewed lockfile per upstream. It records versioned SHA-256
+fingerprints of names, descriptions, input schemas, and annotations. JSON object
+key order does not affect the fingerprints. Verification reports description,
+schema or annotation changes, additions, removals, and changed descriptions that
+match the instructional-content detector. SARIF 2.1.0 uses four stable rule IDs.
+Verification exits with 1 for drift when `--fail-on-drift` is present, 2 for input
+or output errors, and 0 otherwise.
+
+Enable enforcement in the same YAML policy that authorizes your tools.
+
+```yaml
+require_pinned_tools: true
+tool_lockfile: mcpshield.tools.lock.json
+tools:
+  search:
+    scopes: [search]
+```
+
+The path is relative to the policy file. The proxy exposes only authorized,
+pinned tool definitions that still match, with the four fingerprinted fields.
+Before each authorized tool call it checks the live catalog with the call's
+attenuated scopes. Catalog checks allow up to 32 pages in 30 seconds. Missing or
+invalid lockfiles and unverifiable catalogs block the call. Audit entries include
+the pin status and MCP method. Publish reviewed lockfile updates atomically and
+keep the file writable only by trusted operators. Pinning covers advertised
+metadata. Catalog verification and execution use separate requests. Use an
+authenticated upstream and continue enforcing tool policy.
+
 ### Policy hot reload
 
 Both proxy modes poll the YAML or JSON policy file every second by default.
@@ -144,7 +184,7 @@ On Linux, install Bubblewrap (for example, `sudo apt-get install bubblewrap`
 on Ubuntu) and the Python test dependencies with `pip install -e '.[test]'`.
 Run `ruff check .`, `pytest -q` and `python benchmarks/run_bench.py`.
 The Python 3.12.14 run intercepted all 4,000 non-compliant requests and
-allowed all 2,000 compliant requests. The test suite passed 128 tests,
+allowed all 2,000 compliant requests. The test suite passes 158 tests,
 including defensive regression checks mapped to ASI01–ASI10.
 
 The Wave 5 benchmark uses six labelled synthetic queries over 60 tools

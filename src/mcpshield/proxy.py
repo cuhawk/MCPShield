@@ -5,6 +5,7 @@ import json
 import os
 import re
 import sys
+from uuid import uuid4
 
 import httpx
 from fastapi import FastAPI, Request
@@ -13,6 +14,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from .policy import Denied, PolicyReloader
 from .taint import SessionTaint
 from .telemetry import Audit
+from .tool_pin import Drift, catalog_page, classify_tool, load_tool_lockfile
 from .transport_guard import (
     MAX_MESSAGE,
     PROTOCOL_HEADER,
@@ -29,6 +31,11 @@ METHODS = {"initialize", "notifications/initialized", "ping", "tools/list", "too
 
 class UpstreamError(Exception):
     pass
+
+
+UPSTREAM_FAILURES = (ValueError, KeyError, TypeError, OSError, TimeoutError, RecursionError,
+                     httpx.HTTPError, UpstreamError)
+MAX_PIN_CATALOG_PAGES = 32
 
 
 def error(request_id, code, message):
@@ -76,41 +83,127 @@ class Proxy:
                 if not notification:
                     outbound["id"] = request_id
                 self.taint.check_canaries(outbound)
-                if isinstance(self.upstream, HTTPUpstream):
-                    call = self.upstream(outbound, attenuated, protocol_version=protocol_version)
-                else:
-                    call = self.upstream(outbound, attenuated)
-                reply = await asyncio.wait_for(call, 30)
+                if method == "tools/call" and policy.require_pinned_tools:
+                    await self._require_pinned_tool(policy, name, attenuated, protocol_version)
+                reply = await self._exchange(outbound, attenuated, protocol_version)
                 if notification:
                     return None
-                if (not isinstance(reply, dict) or reply.get("jsonrpc") != "2.0"
-                        or "id" not in reply or type(reply["id"]) is not type(request_id)
-                        or reply["id"] != request_id
-                        or ("result" in reply) == ("error" in reply)):
-                    raise UpstreamError
-                if method == "tools/list" and isinstance(reply.get("result"), dict):
-                    result = reply["result"]
-                    tools = []
-                    for tool in result.get("tools", []):
-                        try:
-                            policy.authorize(
-                                tool["name"], {}, scopes
-                            )
-                        except Denied as exc:
-                            if str(exc) != "invalid tool arguments":
-                                continue
-                        tools.append(tool)
-                    result["tools"] = tools
+                if method == "tools/list" and "result" in reply:
+                    if policy.require_pinned_tools:
+                        result = await self._pinned_listing(reply["result"], policy, scopes)
+                        reply = {"jsonrpc": "2.0", "id": request_id, "result": result}
+                    elif isinstance(reply["result"], dict):
+                        result = reply["result"]
+                        result["tools"] = [tool for tool in result.get("tools", [])
+                                           if self._visible(policy, tool["name"], scopes)]
                 self.taint.observe(reply, rule is not None and rule.untrusted_output)
                 self.audit.record("allowed")
                 return reply
             except Denied as exc:
                 self.audit.record("denied")
                 return None if notification else error(request_id, -32001, str(exc))
-            except (ValueError, KeyError, TypeError, OSError, TimeoutError, RecursionError,
-                    httpx.HTTPError, UpstreamError):
+            except UPSTREAM_FAILURES:
                 self.audit.record("upstream_error")
                 return None if notification else error(request_id, -32002, "Upstream failure")
+
+    async def _exchange(self, outbound, scopes, protocol_version):
+        if isinstance(self.upstream, HTTPUpstream):
+            call = self.upstream(outbound, scopes, protocol_version=protocol_version)
+        else:
+            call = self.upstream(outbound, scopes)
+        reply = await asyncio.wait_for(call, 30)
+        if "id" not in outbound:
+            return None
+        request_id = outbound["id"]
+        if (not isinstance(reply, dict) or reply.get("jsonrpc") != "2.0"
+                or "id" not in reply or type(reply["id"]) is not type(request_id)
+                or reply["id"] != request_id or ("result" in reply) == ("error" in reply)):
+            raise UpstreamError
+        return reply
+
+    @staticmethod
+    def _visible(policy, name, scopes):
+        try:
+            policy.authorize(name, {}, scopes)
+        except Denied as exc:
+            return str(exc) == "invalid tool arguments"
+        return True
+
+    def _audit_pin(self, method, status):
+        self.audit.record("tool_pin_blocked", method=method, pin_status=str(status))
+
+    async def _load_pins(self, policy, method):
+        try:
+            return await asyncio.to_thread(load_tool_lockfile, policy.tool_lockfile)
+        except (OSError, ValueError, RecursionError) as exc:
+            self._audit_pin(method, "LOCKFILE_UNAVAILABLE")
+            raise Denied("tool pinning lockfile unavailable") from exc
+
+    async def _pinned_listing(self, result, policy, scopes):
+        method = "tools/list"
+        pins = await self._load_pins(policy, method)
+        try:
+            definitions, cursor = catalog_page(result)
+            visible = []
+            for name, definition in definitions.items():
+                if not self._visible(policy, name, scopes):
+                    continue
+                status = classify_tool(definition, pins.get(name))
+                if status == Drift.UNCHANGED:
+                    visible.append(definition)
+                else:
+                    self._audit_pin(method, status)
+        except (ValueError, RecursionError) as exc:
+            self._audit_pin(method, "CATALOG_UNAVAILABLE")
+            raise Denied("tool pinning catalog unavailable") from exc
+        result = {"tools": visible}
+        if cursor is not None:
+            result["nextCursor"] = cursor
+        return result
+
+    async def _require_pinned_tool(self, policy, name, scopes, protocol_version):
+        method = "tools/call"
+        pins = await self._load_pins(policy, method)
+        pin = pins.get(name)
+        if pin is None:
+            status = Drift.UNPINNED_NEW_TOOL
+        else:
+            try:
+                async with asyncio.timeout(30):
+                    definition = await self._find_definition(name, scopes, protocol_version)
+                status = classify_tool(definition, pin)
+            except UPSTREAM_FAILURES as exc:
+                self._audit_pin(method, "CATALOG_UNAVAILABLE")
+                raise Denied("tool pinning catalog unavailable") from exc
+            if status == Drift.UNCHANGED:
+                self.taint.observe(definition)
+                return
+        self._audit_pin(method, status)
+        raise Denied("tool definition failed pin verification")
+
+    async def _find_definition(self, name, scopes, protocol_version):
+        params = {}
+        seen_names = set()
+        seen_cursors = set()
+        definition = None
+        for _ in range(MAX_PIN_CATALOG_PAGES):
+            request = {"jsonrpc": "2.0", "id": uuid4().hex, "method": "tools/list",
+                       "params": params}
+            self.taint.check_canaries(request)
+            reply = await self._exchange(request, scopes, protocol_version)
+            tools, cursor = catalog_page(reply.get("result"))
+            if not seen_names.isdisjoint(tools):
+                raise UpstreamError
+            seen_names.update(tools)
+            if name in tools:
+                definition = tools[name]
+            if cursor is None:
+                return definition
+            if cursor in seen_cursors:
+                raise UpstreamError
+            seen_cursors.add(cursor)
+            params = {"cursor": cursor}
+        raise UpstreamError
 
 
 class HTTPUpstream:

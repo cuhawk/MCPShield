@@ -18,6 +18,10 @@ def normalize(value):
     return unicodedata.normalize("NFKC", unquote(value)).casefold()
 
 
+def has_instructions(value):
+    return INSTRUCTIONS.search(normalize(value)) is not None
+
+
 class SessionTaint:
     def __init__(self, canaries=()):
         self.canaries = tuple(normalize(x) for x in canaries if x)
@@ -29,11 +33,10 @@ class SessionTaint:
             raise Denied("canary detected")
 
     def observe(self, payload, untrusted=False):
-        self.untrusted |= untrusted or any(
-            INSTRUCTIONS.search(normalize(x)) for x in strings(payload)
-        )
+        instructional = any(has_instructions(value) for value in strings(payload))
+        self.untrusted |= untrusted or instructional
         self.check_canaries(payload)
-        if any(INSTRUCTIONS.search(normalize(x)) for x in strings(payload)):
+        if instructional:
             raise Denied("instructional content detected")
 
     def check_call(self, arguments, tier):
